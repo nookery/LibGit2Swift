@@ -37,6 +37,25 @@ public struct LibGit2CloneProgress: Equatable, Sendable {
     }
 }
 
+/// 推送过程中 libgit2 报告的对象写出进度。
+public struct LibGit2PushProgress: Equatable, Sendable {
+    public let writtenObjects: Int
+    public let totalObjects: Int
+    public let writtenBytes: Int
+
+    /// 根据已写出对象数计算出的进度；远程尚未提供对象总数时为 nil。
+    public var fractionCompleted: Double? {
+        guard totalObjects > 0 else { return nil }
+        return min(max(Double(writtenObjects) / Double(totalObjects), 0), 1)
+    }
+
+    public init(writtenObjects: Int, totalObjects: Int, writtenBytes: Int) {
+        self.writtenObjects = writtenObjects
+        self.totalObjects = totalObjects
+        self.writtenBytes = writtenBytes
+    }
+}
+
 private final class CloneProgressPayload: @unchecked Sendable {
     let onProgress: (@Sendable (LibGit2CloneProgress) -> Void)?
     let cancellation: GitCancellationToken?
@@ -47,6 +66,16 @@ private final class CloneProgressPayload: @unchecked Sendable {
     ) {
         self.onProgress = onProgress
         self.cancellation = cancellation
+    }
+}
+
+private final class PushProgressPayload: @unchecked Sendable {
+    let onProgress: (@Sendable (LibGit2PushProgress) -> Void)?
+    let verbose: Bool
+
+    init(onProgress: (@Sendable (LibGit2PushProgress) -> Void)?, verbose: Bool) {
+        self.onProgress = onProgress
+        self.verbose = verbose
     }
 }
 
@@ -67,6 +96,20 @@ private struct NetworkCallbacks: SuperLog {
         return 0
     }
 
+    /// 带进度负载的 Push 回调：向调用方上报结构化写出进度。
+    static let pushTransferProgressWithPayload: git_push_transfer_progress = { (current: UInt32, total: UInt32, bytes: Int, payload: UnsafeMutableRawPointer?) -> Int32 in
+        guard let payload else { return 0 }
+        let progressPayload = Unmanaged<PushProgressPayload>.fromOpaque(payload).takeUnretainedValue()
+        if progressPayload.verbose {
+            let percent = total > 0 ? Float(current) / Float(total) * 100 : 0
+            os_log("\(Self.t)Push progress: \(String(format: "%.1f", percent))%")
+        }
+        progressPayload.onProgress?(
+            LibGit2PushProgress(writtenObjects: Int(current), totalObjects: Int(total), writtenBytes: bytes)
+        )
+        return 0
+    }
+
     /// Fetch/Clone 进度回调函数
     static let transferProgress: @convention(c) (UnsafePointer<git_indexer_progress>?, UnsafeMutableRawPointer?) -> Int32 = { (progress, payload) in
         guard let progress = progress else { return 0 }
@@ -80,7 +123,9 @@ private struct NetworkCallbacks: SuperLog {
         return 0
     }
 
-    /// 只用于 clone 的进度回调。fetch/pull 仍使用上面的 Bool payload，避免改变已有 ABI 约定。
+    /// clone/fetch/pull 共用的进度回调。payload 必须在整个同步网络调用期间
+    /// 保持有效（调用方用 withExtendedLifetime 维持）。
+    /// 无负载调用（fetch/pull 未传 onProgress 时）仍走上面的 Bool payload 回调。
     static let cloneTransferProgress: @convention(c) (UnsafePointer<git_indexer_progress>?, UnsafeMutableRawPointer?) -> Int32 = { progress, payload in
         guard let progress, let payload else { return 0 }
 
@@ -259,7 +304,12 @@ extension LibGit2 {
     /// - Parameters:
     ///   - path: 仓库路径
     ///   - verbose: 是否输出详细日志
-    public static func push(at path: String, verbose: Bool = true) throws {
+    ///   - onProgress: 接收 libgit2 报告的对象写出进度
+    public static func push(
+        at path: String,
+        verbose: Bool = true,
+        onProgress: (@Sendable (LibGit2PushProgress) -> Void)? = nil
+    ) throws {
         try LibGit2.serialized(at: path) {
             guard let binding = try upstreamBinding(at: path) else {
                 let branch = (try? currentBranchName(at: path)) ?? "HEAD"
@@ -267,7 +317,7 @@ extension LibGit2 {
             }
             // 推送到 upstream 指向的远程分支：
             //   refs/heads/<local> -> refs/heads/<remoteBranch>
-            try pushRefspecs([binding.pushRefspec], at: path, remote: binding.remote, verbose: verbose)
+            try pushRefspecs([binding.pushRefspec], at: path, remote: binding.remote, verbose: verbose, onProgress: onProgress)
         }
     }
 
@@ -298,7 +348,8 @@ extension LibGit2 {
         remoteBranch: String? = nil,
         at path: String,
         setUpstream: Bool = true,
-        verbose: Bool = true
+        verbose: Bool = true,
+        onProgress: (@Sendable (LibGit2PushProgress) -> Void)? = nil
     ) throws {
         try LibGit2.serialized(at: path) {
             let trimmedLocalBranch = localBranch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -311,7 +362,7 @@ extension LibGit2 {
 
             let destinationBranch = (trimmedRemoteBranch?.isEmpty == false ? trimmedRemoteBranch : nil) ?? trimmedLocalBranch
             let refspec = "refs/heads/\(trimmedLocalBranch):refs/heads/\(destinationBranch)"
-            try pushRefspecs([refspec], at: path, remote: trimmedRemote, verbose: verbose)
+            try pushRefspecs([refspec], at: path, remote: trimmedRemote, verbose: verbose, onProgress: onProgress)
 
             if setUpstream {
                 try setConfig(key: "branch.\(trimmedLocalBranch).remote", value: trimmedRemote, at: path, verbose: false)
@@ -371,7 +422,13 @@ extension LibGit2 {
     }
 
     /// 使用指定 refspec 推送到远程仓库。
-    public static func pushRefspecs(_ refspecs: [String], at path: String, remote: String = "origin", verbose: Bool = true) throws {
+    public static func pushRefspecs(
+        _ refspecs: [String],
+        at path: String,
+        remote: String = "origin",
+        verbose: Bool = true,
+        onProgress: (@Sendable (LibGit2PushProgress) -> Void)? = nil
+    ) throws {
         try LibGit2.serialized(at: path) {
             NetworkCallbacks.verbose = verbose
             if NetworkCallbacks.verbose { os_log("\(t)Pushing to remote: \(remote)") }
@@ -416,18 +473,26 @@ extension LibGit2 {
                 var pushOpts = git_push_options()
                 git_push_init_options(&pushOpts, UInt32(GIT_PUSH_OPTIONS_VERSION))
 
-                // 设置进度回调
-                pushOpts.callbacks.push_transfer_progress = NetworkCallbacks.pushTransferProgress
-                let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-                verbosePayloadPtr.pointee = verbose
-
                 // 设置凭据回调
                 pushOpts.callbacks.credentials = gitCredentialCallback
-                pushOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
 
-                let result = git_remote_push(remotePtr, &gitRefspecs, &pushOpts)
-                verbosePayloadPtr.deallocate()
-                return result
+                let pushResult: Int32
+                if let onProgress {
+                    let progressPayload = PushProgressPayload(onProgress: onProgress, verbose: verbose)
+                    pushOpts.callbacks.push_transfer_progress = NetworkCallbacks.pushTransferProgressWithPayload
+                    pushOpts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
+                    pushResult = withExtendedLifetime(progressPayload) {
+                        git_remote_push(remotePtr, &gitRefspecs, &pushOpts)
+                    }
+                } else {
+                    pushOpts.callbacks.push_transfer_progress = NetworkCallbacks.pushTransferProgress
+                    let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+                    verbosePayloadPtr.pointee = verbose
+                    pushOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
+                    pushResult = git_remote_push(remotePtr, &gitRefspecs, &pushOpts)
+                    verbosePayloadPtr.deallocate()
+                }
+                return pushResult
             }
 
             if result_strarray != 0 {
@@ -478,10 +543,12 @@ extension LibGit2 {
     ///   - path: 仓库路径
     ///   - strategy: 拉取策略（merge / fast-forward-only / rebase）
     ///   - verbose: 是否输出详细日志
+    ///   - onProgress: 接收 upstream fetch 的对象传输进度
     public static func pull(
         at path: String,
         strategy: PullStrategy = .merge,
-        verbose: Bool = true
+        verbose: Bool = true,
+        onProgress: (@Sendable (LibGit2CloneProgress) -> Void)? = nil
     ) throws {
         try LibGit2.serialized(at: path) {
             NetworkCallbacks.verbose = verbose
@@ -516,7 +583,8 @@ extension LibGit2 {
                 repo: repo,
                 remote: remotePtr,
                 refspec: binding.fetchRefspec,
-                verbose: verbose
+                verbose: verbose,
+                onProgress: onProgress
             )
 
             // 解析 upstream 引用到具体 commit。必须显式检查：不在时通常意味着
@@ -608,27 +676,49 @@ extension LibGit2 {
         repo: OpaquePointer,
         remote: OpaquePointer,
         refspec: String,
-        verbose: Bool
+        verbose: Bool,
+        onProgress: (@Sendable (LibGit2CloneProgress) -> Void)? = nil
     ) throws {
         var fetchOpts = git_fetch_options()
         git_fetch_init_options(&fetchOpts, UInt32(GIT_FETCH_OPTIONS_VERSION))
         fetchOpts.callbacks.credentials = gitCredentialCallback
-        fetchOpts.callbacks.transfer_progress = NetworkCallbacks.transferProgress
 
-        let verbosePayload = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-        verbosePayload.pointee = verbose
-        defer { verbosePayload.deallocate() }
-        fetchOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayload)
+        let result: Int32
+        if let onProgress {
+            let progressPayload = CloneProgressPayload(onProgress: onProgress, cancellation: nil)
+            fetchOpts.callbacks.transfer_progress = NetworkCallbacks.cloneTransferProgress
+            fetchOpts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
 
-        let refspecPointer = strdup(refspec)
-        defer { free(refspecPointer) }
+            let refspecPointer = strdup(refspec)
+            defer { free(refspecPointer) }
 
-        var refspecs = git_strarray()
-        var refspecArray: [UnsafeMutablePointer<CChar>?] = [refspecPointer]
-        let result = refspecArray.withUnsafeMutableBufferPointer { buffer -> Int32 in
-            refspecs.strings = buffer.baseAddress
-            refspecs.count = 1
-            return git_remote_fetch(remote, &refspecs, &fetchOpts, nil)
+            var refspecs = git_strarray()
+            var refspecArray: [UnsafeMutablePointer<CChar>?] = [refspecPointer]
+            result = withExtendedLifetime(progressPayload) {
+                refspecArray.withUnsafeMutableBufferPointer { buffer -> Int32 in
+                    refspecs.strings = buffer.baseAddress
+                    refspecs.count = 1
+                    return git_remote_fetch(remote, &refspecs, &fetchOpts, nil)
+                }
+            }
+        } else {
+            fetchOpts.callbacks.transfer_progress = NetworkCallbacks.transferProgress
+
+            let verbosePayload = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+            verbosePayload.pointee = verbose
+            defer { verbosePayload.deallocate() }
+            fetchOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayload)
+
+            let refspecPointer = strdup(refspec)
+            defer { free(refspecPointer) }
+
+            var refspecs = git_strarray()
+            var refspecArray: [UnsafeMutablePointer<CChar>?] = [refspecPointer]
+            result = refspecArray.withUnsafeMutableBufferPointer { buffer -> Int32 in
+                refspecs.strings = buffer.baseAddress
+                refspecs.count = 1
+                return git_remote_fetch(remote, &refspecs, &fetchOpts, nil)
+            }
         }
 
         guard result == 0 else {
@@ -807,7 +897,14 @@ extension LibGit2 {
 
 
     /// Fetch remote refs without merging them into the current branch.
-    public static func fetch(at path: String, remote: String = "origin", prune: Bool = true, verbose: Bool = true) throws {
+    /// - Parameter onProgress: 接收 libgit2 报告的对象接收与 delta 处理进度。
+    public static func fetch(
+        at path: String,
+        remote: String = "origin",
+        prune: Bool = true,
+        verbose: Bool = true,
+        onProgress: (@Sendable (LibGit2CloneProgress) -> Void)? = nil
+    ) throws {
         try LibGit2.serialized(at: path) {
             NetworkCallbacks.verbose = verbose
 
@@ -828,15 +925,25 @@ extension LibGit2 {
             var fetchOpts = git_fetch_options()
             git_fetch_init_options(&fetchOpts, UInt32(GIT_FETCH_OPTIONS_VERSION))
             fetchOpts.callbacks.credentials = gitCredentialCallback
-            fetchOpts.callbacks.transfer_progress = NetworkCallbacks.transferProgress
             fetchOpts.prune = prune ? GIT_FETCH_PRUNE : GIT_FETCH_NO_PRUNE
 
-            let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-            verbosePayloadPtr.pointee = verbose
-            defer { verbosePayloadPtr.deallocate() }
-            fetchOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
+            let result: Int32
+            if let onProgress {
+                let progressPayload = CloneProgressPayload(onProgress: onProgress, cancellation: nil)
+                fetchOpts.callbacks.transfer_progress = NetworkCallbacks.cloneTransferProgress
+                fetchOpts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
+                result = withExtendedLifetime(progressPayload) {
+                    git_remote_fetch(remoteObj, nil, &fetchOpts, nil)
+                }
+            } else {
+                fetchOpts.callbacks.transfer_progress = NetworkCallbacks.transferProgress
+                let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+                verbosePayloadPtr.pointee = verbose
+                fetchOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
+                result = git_remote_fetch(remoteObj, nil, &fetchOpts, nil)
+                verbosePayloadPtr.deallocate()
+            }
 
-            let result = git_remote_fetch(remoteObj, nil, &fetchOpts, nil)
             if result != 0 {
                 if let error = git_error_last() {
                     let message = String(cString: error.pointee.message)
