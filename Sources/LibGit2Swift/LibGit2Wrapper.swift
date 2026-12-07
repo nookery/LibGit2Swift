@@ -388,6 +388,8 @@ public enum LibGit2Error: Error, LocalizedError {
     case invalidReference
     case networkError(Int)
     case authenticationError
+    /// 该远程可用的身份全部被服务器拒绝。
+    case credentialRejected(accounts: [String], message: String)
     case localChangesWouldBeOverwritten(message: String)
     /// 当前仓库未设置 upstream（`branch.<name>.remote` / `branch.<name>.merge`）。
     case noUpstreamConfigured(branch: String)
@@ -442,6 +444,8 @@ public enum LibGit2Error: Error, LocalizedError {
             return "Network error occurred: \(code)"
         case .authenticationError:
             return "Authentication failed"
+        case let .credentialRejected(accounts, message):
+            return "Authentication failed for every available account (\(accounts.joined(separator: ", "))). Last error: \(message)"
         case let .localChangesWouldBeOverwritten(message):
             return message
         case let .noUpstreamConfigured(branch):
@@ -456,6 +460,8 @@ public enum LibGit2Error: Error, LocalizedError {
     public var recoverySuggestion: String? {
         switch self {
         case .authenticationError:
+            return "Please check your credentials and try again"
+        case .credentialRejected:
             return "Please check your credentials and try again"
         case .networkError:
             return "Please check your network connection"

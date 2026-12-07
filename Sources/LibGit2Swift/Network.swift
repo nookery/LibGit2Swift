@@ -161,6 +161,12 @@ extension LibGit2 {
             return true
         }
 
+        // GitHub/GitLab 对「当前身份无权访问的私有仓库」返回 404 而不是 401/403。
+        // 只有把它算作认证类，换身份重试才会生效。
+        if let status = httpStatusCode(in: errorMessage), [401, 403, 404].contains(status) {
+            return true
+        }
+
         // 检查错误消息中是否包含认证相关的关键词
         let lowercasedMessage = errorMessage.lowercased()
         let authKeywords = [
@@ -176,6 +182,67 @@ extension LibGit2 {
         ]
 
         return authKeywords.contains { lowercasedMessage.contains($0) }
+    }
+
+    /// libgit2 在 HTTP 状态码不符合预期时给出的消息形如
+    /// `unexpected http status code: 404`。
+    static func httpStatusCode(in errorMessage: String) -> Int? {
+        guard let range = errorMessage.range(of: "http status code:", options: .caseInsensitive) else {
+            return nil
+        }
+        let digits = errorMessage[range.upperBound...].drop { $0 == " " }.prefix { $0.isNumber }
+        return Int(digits)
+    }
+
+    /// 远程对象当前配置的 URL。
+    private static func remoteURLString(_ remote: OpaquePointer?) -> String? {
+        guard let remote, let cString = git_remote_url(remote) else { return nil }
+        return String(cString: cString)
+    }
+
+    /// 依次把候选身份交给 libgit2，直到服务器接受。
+    ///
+    /// 只有服务器能判定某个身份对该仓库是否有效，所以同一 host 存在多个账号时
+    /// 不能猜：逐个尝试，全部被拒再报出尝试过的账号。
+    private static func withCredentialCandidates<T>(
+        remoteURL: String?,
+        repositoryPath: String?,
+        _ body: () throws -> T
+    ) throws -> T {
+        guard let remoteURL, let host = CredentialManager.host(of: remoteURL) else {
+            return try body()
+        }
+
+        let candidates = CredentialManager.credentials(for: remoteURL, workingDirectory: repositoryPath)
+        guard candidates.isEmpty == false else { return try body() }
+
+        // 当前身份按 host 记录在进程内，同一 host 的网络操作必须串行。
+        let hostLock = ActiveCredentialStore.shared.hostLock(for: host)
+        hostLock.lock()
+        defer { hostLock.unlock() }
+
+        var rejected: [String] = []
+        var lastMessage = ""
+        for candidate in candidates {
+            ActiveCredentialStore.shared.set(candidate, for: host)
+            do {
+                let value = try body()
+                ActiveCredentialStore.shared.set(nil, for: host)
+                return value
+            } catch {
+                ActiveCredentialStore.shared.set(nil, for: host)
+                guard let libGit2Error = error as? LibGit2Error,
+                      case .authenticationError = libGit2Error else {
+                    throw error
+                }
+                rejected.append(candidate.username)
+                // body 抛出的是抽象的 authenticationError，原始的 HTTP 状态码
+                // 只存在于 libgit2 的线程局部错误里。
+                lastMessage = git_error_last().map { String(cString: $0.pointee.message) } ?? ""
+            }
+        }
+
+        throw LibGit2Error.credentialRejected(accounts: rejected, message: lastMessage)
     }
 
     /// 检查错误是否是网络/SSL 错误
@@ -464,66 +531,71 @@ extension LibGit2 {
             let refspecPointers = trimmedRefspecs.map { strdup($0) }
             defer { refspecPointers.forEach { free($0) } }
 
-            var gitRefspecs = git_strarray()
-            var refspecArray = refspecPointers
-            let result_strarray = refspecArray.withUnsafeMutableBufferPointer { buffer -> Int32 in
-                gitRefspecs.strings = buffer.baseAddress
-                gitRefspecs.count = trimmedRefspecs.count
+            try withCredentialCandidates(
+                remoteURL: remoteURLString(remotePtr),
+                repositoryPath: path
+            ) {
+                var gitRefspecs = git_strarray()
+                var refspecArray = refspecPointers
+                let result_strarray = refspecArray.withUnsafeMutableBufferPointer { buffer -> Int32 in
+                    gitRefspecs.strings = buffer.baseAddress
+                    gitRefspecs.count = trimmedRefspecs.count
 
-                var pushOpts = git_push_options()
-                git_push_init_options(&pushOpts, UInt32(GIT_PUSH_OPTIONS_VERSION))
+                    var pushOpts = git_push_options()
+                    git_push_init_options(&pushOpts, UInt32(GIT_PUSH_OPTIONS_VERSION))
 
-                // 设置凭据回调
-                pushOpts.callbacks.credentials = gitCredentialCallback
+                    // 设置凭据回调
+                    pushOpts.callbacks.credentials = gitCredentialCallback
 
-                let pushResult: Int32
-                if let onProgress {
-                    let progressPayload = PushProgressPayload(onProgress: onProgress, verbose: verbose)
-                    pushOpts.callbacks.push_transfer_progress = NetworkCallbacks.pushTransferProgressWithPayload
-                    pushOpts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
-                    pushResult = withExtendedLifetime(progressPayload) {
-                        git_remote_push(remotePtr, &gitRefspecs, &pushOpts)
+                    let pushResult: Int32
+                    if let onProgress {
+                        let progressPayload = PushProgressPayload(onProgress: onProgress, verbose: verbose)
+                        pushOpts.callbacks.push_transfer_progress = NetworkCallbacks.pushTransferProgressWithPayload
+                        pushOpts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
+                        pushResult = withExtendedLifetime(progressPayload) {
+                            git_remote_push(remotePtr, &gitRefspecs, &pushOpts)
+                        }
+                    } else {
+                        pushOpts.callbacks.push_transfer_progress = NetworkCallbacks.pushTransferProgress
+                        let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+                        verbosePayloadPtr.pointee = verbose
+                        pushOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
+                        pushResult = git_remote_push(remotePtr, &gitRefspecs, &pushOpts)
+                        verbosePayloadPtr.deallocate()
                     }
-                } else {
-                    pushOpts.callbacks.push_transfer_progress = NetworkCallbacks.pushTransferProgress
-                    let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-                    verbosePayloadPtr.pointee = verbose
-                    pushOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
-                    pushResult = git_remote_push(remotePtr, &gitRefspecs, &pushOpts)
-                    verbosePayloadPtr.deallocate()
+                    return pushResult
                 }
-                return pushResult
-            }
 
-            if result_strarray != 0 {
-                var errorMessage = "Unknown push error"
+                if result_strarray != 0 {
+                    var errorMessage = "Unknown push error"
 
-                // 尝试从 libgit2 获取错误消息
-                if let error = git_error_last() {
-                    let message = String(cString: error.pointee.message)
-                    if !message.isEmpty {
-                        errorMessage = message
+                    // 尝试从 libgit2 获取错误消息
+                    if let error = git_error_last() {
+                        let message = String(cString: error.pointee.message)
+                        if !message.isEmpty {
+                            errorMessage = message
+                        }
                     }
+
+                    // 如果没有具体的错误消息，提供通用说明
+                    if errorMessage == "Unknown push error" || errorMessage.isEmpty {
+                        errorMessage = "Push failed - please check your credentials and network connection"
+                    }
+
+                    if NetworkCallbacks.verbose { os_log("\(t)Push failed with code \(result_strarray): \(errorMessage)") }
+
+                    // 检查是否是认证错误
+                    if isAuthenticationError(result_strarray, errorMessage: errorMessage) {
+                        throw LibGit2Error.authenticationError
+                    }
+
+                    // 检查是否是网络/SSL 错误
+                    if isNetworkError(result_strarray, errorMessage: errorMessage) {
+                        throw LibGit2Error.networkError(Int(result_strarray))
+                    }
+
+                    throw LibGit2Error.pushFailed(errorMessage)
                 }
-
-                // 如果没有具体的错误消息，提供通用说明
-                if errorMessage == "Unknown push error" || errorMessage.isEmpty {
-                    errorMessage = "Push failed - please check your credentials and network connection"
-                }
-
-                if NetworkCallbacks.verbose { os_log("\(t)Push failed with code \(result_strarray): \(errorMessage)") }
-
-                // 检查是否是认证错误
-                if isAuthenticationError(result_strarray, errorMessage: errorMessage) {
-                    throw LibGit2Error.authenticationError
-                }
-
-                // 检查是否是网络/SSL 错误
-                if isNetworkError(result_strarray, errorMessage: errorMessage) {
-                    throw LibGit2Error.networkError(Int(result_strarray))
-                }
-
-                throw LibGit2Error.pushFailed(errorMessage)
             }
 
             if NetworkCallbacks.verbose { os_log("\(t)Push completed successfully") }
@@ -579,13 +651,18 @@ extension LibGit2 {
                 throw LibGit2Error.remoteNotFound(binding.remote)
             }
 
-            try fetchIntoRemoteTracking(
-                repo: repo,
-                remote: remotePtr,
-                refspec: binding.fetchRefspec,
-                verbose: verbose,
-                onProgress: onProgress
-            )
+            try withCredentialCandidates(
+                remoteURL: remoteURLString(remotePtr),
+                repositoryPath: path
+            ) {
+                try fetchIntoRemoteTracking(
+                    repo: repo,
+                    remote: remotePtr,
+                    refspec: binding.fetchRefspec,
+                    verbose: verbose,
+                    onProgress: onProgress
+                )
+            }
 
             // 解析 upstream 引用到具体 commit。必须显式检查：不在时通常意味着
             // 该远程分支从未被 fetch 过，而非"已是最新"。
@@ -922,40 +999,45 @@ extension LibGit2 {
             let restoreRemoteURL = rewriteRemoteURLForSSHConfig(repo: repo, remoteName: remote, remote: &remoteObj)
             defer { restoreRemoteURL?() }
 
-            var fetchOpts = git_fetch_options()
-            git_fetch_init_options(&fetchOpts, UInt32(GIT_FETCH_OPTIONS_VERSION))
-            fetchOpts.callbacks.credentials = gitCredentialCallback
-            fetchOpts.prune = prune ? GIT_FETCH_PRUNE : GIT_FETCH_NO_PRUNE
+            try withCredentialCandidates(
+                remoteURL: remoteURLString(remoteObj),
+                repositoryPath: path
+            ) {
+                var fetchOpts = git_fetch_options()
+                git_fetch_init_options(&fetchOpts, UInt32(GIT_FETCH_OPTIONS_VERSION))
+                fetchOpts.callbacks.credentials = gitCredentialCallback
+                fetchOpts.prune = prune ? GIT_FETCH_PRUNE : GIT_FETCH_NO_PRUNE
 
-            let result: Int32
-            if let onProgress {
-                let progressPayload = CloneProgressPayload(onProgress: onProgress, cancellation: nil)
-                fetchOpts.callbacks.transfer_progress = NetworkCallbacks.cloneTransferProgress
-                fetchOpts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
-                result = withExtendedLifetime(progressPayload) {
-                    git_remote_fetch(remoteObj, nil, &fetchOpts, nil)
+                let result: Int32
+                if let onProgress {
+                    let progressPayload = CloneProgressPayload(onProgress: onProgress, cancellation: nil)
+                    fetchOpts.callbacks.transfer_progress = NetworkCallbacks.cloneTransferProgress
+                    fetchOpts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
+                    result = withExtendedLifetime(progressPayload) {
+                        git_remote_fetch(remoteObj, nil, &fetchOpts, nil)
+                    }
+                } else {
+                    fetchOpts.callbacks.transfer_progress = NetworkCallbacks.transferProgress
+                    let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
+                    verbosePayloadPtr.pointee = verbose
+                    fetchOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
+                    result = git_remote_fetch(remoteObj, nil, &fetchOpts, nil)
+                    verbosePayloadPtr.deallocate()
                 }
-            } else {
-                fetchOpts.callbacks.transfer_progress = NetworkCallbacks.transferProgress
-                let verbosePayloadPtr = UnsafeMutablePointer<Bool>.allocate(capacity: 1)
-                verbosePayloadPtr.pointee = verbose
-                fetchOpts.callbacks.payload = UnsafeMutableRawPointer(verbosePayloadPtr)
-                result = git_remote_fetch(remoteObj, nil, &fetchOpts, nil)
-                verbosePayloadPtr.deallocate()
-            }
 
-            if result != 0 {
-                if let error = git_error_last() {
-                    let message = String(cString: error.pointee.message)
-                    if isAuthenticationError(result, errorMessage: message) {
-                        throw LibGit2Error.authenticationError
+                if result != 0 {
+                    if let error = git_error_last() {
+                        let message = String(cString: error.pointee.message)
+                        if isAuthenticationError(result, errorMessage: message) {
+                            throw LibGit2Error.authenticationError
+                        }
+                        if isNetworkError(result, errorMessage: message) {
+                            throw LibGit2Error.networkError(Int(result))
+                        }
+                        throw LibGit2Error.pullFailed(message)
                     }
-                    if isNetworkError(result, errorMessage: message) {
-                        throw LibGit2Error.networkError(Int(result))
-                    }
-                    throw LibGit2Error.pullFailed(message)
+                    throw LibGit2Error.pullFailed("Fetch failed")
                 }
-                throw LibGit2Error.pullFailed("Fetch failed")
             }
         }
     }
@@ -1004,25 +1086,37 @@ extension LibGit2 {
             )
             cloneOpts.fetch_opts.callbacks.transfer_progress = NetworkCallbacks.cloneTransferProgress
             cloneOpts.fetch_opts.callbacks.payload = Unmanaged.passUnretained(progressPayload).toOpaque()
+            cloneOpts.fetch_opts.callbacks.credentials = gitCredentialCallback
 
-            var repo: OpaquePointer? = nil
-            let result = withExtendedLifetime(progressPayload) {
-                git_clone(&repo, effectiveURL, destination, &cloneOpts)
-            }
+            var attempted = false
+            // destination 此刻还不存在，不能当作 credential helper 的工作目录。
+            try withCredentialCandidates(remoteURL: effectiveURL, repositoryPath: nil) {
+                // 上一次尝试可能留下半成品目录，必须清掉才能重新 clone。
+                if attempted { try? FileManager.default.removeItem(atPath: destination) }
+                attempted = true
 
-            if result != 0 || repo == nil {
-                if cancellation?.isCancelled == true {
-                    // 取消发生在传输中途：清理可能残留的半成品目录，避免留下
-                    // 一个无法使用、又会让下次 clone 判定为"目录非空"的仓库。
-                    try? FileManager.default.removeItem(atPath: destination)
-                    throw CancellationError()
+                var repo: OpaquePointer? = nil
+                let result = withExtendedLifetime(progressPayload) {
+                    git_clone(&repo, effectiveURL, destination, &cloneOpts)
                 }
-                let message = git_error_last().map { String(cString: $0.pointee.message) }
-                os_log("\(t)Clone failed: \(message ?? "unknown error")")
-                throw LibGit2Error.cloneFailed(message: message)
-            }
 
-            git_repository_free(repo)
+                if result != 0 || repo == nil {
+                    if cancellation?.isCancelled == true {
+                        // 取消发生在传输中途：清理可能残留的半成品目录，避免留下
+                        // 一个无法使用、又会让下次 clone 判定为"目录非空"的仓库。
+                        try? FileManager.default.removeItem(atPath: destination)
+                        throw CancellationError()
+                    }
+                    let message = git_error_last().map { String(cString: $0.pointee.message) }
+                    os_log("\(t)Clone failed: \(message ?? "unknown error")")
+                    if let message, isAuthenticationError(result, errorMessage: message) {
+                        throw LibGit2Error.authenticationError
+                    }
+                    throw LibGit2Error.cloneFailed(message: message)
+                }
+
+                git_repository_free(repo)
+            }
 
             os_log("🐚 LibGit2: Repository cloned successfully to: %{public}@", destination)
         }

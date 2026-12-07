@@ -14,9 +14,10 @@ final class CredentialTests: LibGit2SwiftTestCase {
         try XCTSkipIf(isRunningInCI(), "Keychain tests skipped in CI environment")
 
         // 保存测试凭据到 Keychain
-        let testURL = "https://github.com/test/test-repo.git"
+        let testURL = "https://\(makeTestHost())/test/test-repo.git"
         let testUsername = "test_user_\(UUID().uuidString.prefix(8))"
         let testPassword = "test_password_\(UUID().uuidString)"
+        defer { deleteKeychainCredential(for: testURL, account: testUsername) }
 
         // 保存凭据
         CredentialManager.saveCredentialToKeychain(
@@ -32,9 +33,6 @@ final class CredentialTests: LibGit2SwiftTestCase {
         XCTAssertNotNil(retrieved, "Should retrieve credential from Keychain")
         XCTAssertEqual(retrieved?.username, testUsername, "Username should match")
         XCTAssertEqual(retrieved?.password, testPassword, "Password should match")
-
-        // 清理：删除测试凭据
-        deleteKeychainCredential(for: testURL)
     }
 
     func testGetCredentialFromKeychainNotFound() throws {
@@ -53,9 +51,10 @@ final class CredentialTests: LibGit2SwiftTestCase {
         // 跳过在 CI 环境中的测试
         try XCTSkipIf(isRunningInCI(), "Keychain tests skipped in CI environment")
 
-        let testURL = "https://github.com/test/save-test.git"
+        let testURL = "https://\(makeTestHost())/test/save-test.git"
         let testUsername = "save_test_user"
         let testPassword = "save_test_password"
+        defer { deleteKeychainCredential(for: testURL, account: testUsername) }
 
         // 保存凭据
         CredentialManager.saveCredentialToKeychain(
@@ -68,9 +67,6 @@ final class CredentialTests: LibGit2SwiftTestCase {
         let retrieved = CredentialManager.getCredentialFromKeychain(for: testURL)
         XCTAssertNotNil(retrieved, "Credential should be saved")
         XCTAssertEqual(retrieved?.username, testUsername)
-
-        // 清理
-        deleteKeychainCredential(for: testURL)
     }
 
     func testGetCredentialIntegration() throws {
@@ -78,9 +74,10 @@ final class CredentialTests: LibGit2SwiftTestCase {
         try XCTSkipIf(isRunningInCI(), "Keychain tests skipped in CI environment")
 
         // 测试完整的 getCredential 流程
-        let testURL = "https://gitlab.com/test/integration-test.git"
+        let testURL = "https://\(makeTestHost())/test/integration-test.git"
         let testUsername = "integration_user"
         let testPassword = "integration_password"
+        defer { deleteKeychainCredential(for: testURL, account: testUsername) }
 
         // 保存凭据
         CredentialManager.saveCredentialToKeychain(
@@ -95,9 +92,69 @@ final class CredentialTests: LibGit2SwiftTestCase {
         XCTAssertNotNil(retrieved, "Should retrieve credential through getCredential")
         XCTAssertEqual(retrieved?.username, testUsername)
         XCTAssertEqual(retrieved?.password, testPassword)
+    }
 
-        // 清理
-        deleteKeychainCredential(for: testURL)
+    /// 同一 host 下的多个账号必须全部返回且顺序稳定，否则「逐个尝试」不可复现。
+    func testKeychainCredentialsReturnsEveryAccountInStableOrder() throws {
+        try XCTSkipIf(isRunningInCI(), "Keychain tests skipped in CI environment")
+
+        let testURL = "https://\(makeTestHost())/test/multi-account.git"
+        let accounts = ["zeta_account", "alpha_account", "middle_account"]
+        defer { accounts.forEach { deleteKeychainCredential(for: testURL, account: $0) } }
+
+        for account in accounts {
+            CredentialManager.saveCredentialToKeychain(
+                username: account,
+                password: "password_\(account)",
+                for: testURL
+            )
+        }
+
+        let credentials = CredentialManager.keychainCredentials(for: testURL)
+        XCTAssertEqual(credentials.map(\.username), accounts.sorted())
+    }
+
+    /// `kSecAttrProtocol` 存的是 4 字符 SecProtocolType 码，写成 URL scheme 永远匹配不到。
+    func testKeychainProtocolUsesSecProtocolTypeCodes() {
+        XCTAssertEqual(CredentialManager.keychainProtocol(for: "https"), "htps")
+        XCTAssertEqual(CredentialManager.keychainProtocol(for: "HTTPS"), "htps")
+        XCTAssertEqual(CredentialManager.keychainProtocol(for: "http"), "http")
+        XCTAssertNil(CredentialManager.keychainProtocol(for: "ssh"))
+        XCTAssertNil(CredentialManager.keychainProtocol(for: nil))
+    }
+
+    /// 私有仓库无权限时 GitHub 返回 404，必须能解析出来才能归入认证类。
+    func testHTTPStatusCodeParsing() {
+        XCTAssertEqual(LibGit2.httpStatusCode(in: "unexpected http status code: 404"), 404)
+        XCTAssertEqual(LibGit2.httpStatusCode(in: "Unexpected HTTP Status Code: 401"), 401)
+        XCTAssertNil(LibGit2.httpStatusCode(in: "Failed to connect to github.com port 443"))
+    }
+
+    /// 重试期间指定的身份必须被凭据回调采用。
+    func testCredentialCallbackUsesActiveCredentialForHost() throws {
+        try XCTSkipIf(isRunningInCI(), "Keychain tests skipped in CI environment")
+
+        let host = makeTestHost()
+        let url = "https://\(host)/test/active.git"
+        ActiveCredentialStore.shared.set(
+            GitCredential(username: "active_user", password: "active_password", source: .keychain),
+            for: host
+        )
+        defer { ActiveCredentialStore.shared.set(nil, for: host) }
+
+        var credentialPtr: UnsafeMutablePointer<git_credential>?
+        let result = withUnsafeMutablePointer(to: &credentialPtr) { ptr in
+            gitCredentialCallback(
+                ptr,
+                (url as NSString).utf8String,
+                nil,
+                GIT_CREDENTIAL_USERPASS_PLAINTEXT.rawValue,
+                nil
+            )
+        }
+        if let credentialPtr { git_credential_free(credentialPtr) }
+
+        XCTAssertEqual(result, 0, "Active credential should be used by the callback")
     }
 
     func testCredentialWithInvalidURL() {
@@ -117,7 +174,7 @@ final class CredentialTests: LibGit2SwiftTestCase {
         let testURL = "https://nonexistent-domain-12345.com/test/no-credential-test.git"
 
         // 确保没有这个凭据
-        deleteKeychainCredential(for: testURL)
+        deleteKeychainCredential(for: testURL, account: "test_user")
 
         // 调用回调函数
         let urlPointer = (testURL as NSString).utf8String
@@ -137,7 +194,7 @@ final class CredentialTests: LibGit2SwiftTestCase {
         XCTAssertEqual(result, Int32(GIT_EUSER.rawValue), "Should return GIT_EUSER when no credential found")
 
         // 清理（如果测试失败可能创建了凭据）
-        deleteKeychainCredential(for: testURL)
+        deleteKeychainCredential(for: testURL, account: "test_user")
     }
 
     // MARK: - Helper Methods
@@ -149,25 +206,24 @@ final class CredentialTests: LibGit2SwiftTestCase {
         return ciVariables.contains { ProcessInfo.processInfo.environment[$0] != nil }
     }
 
-    /// 从 Keychain 删除测试凭据
-    private func deleteKeychainCredential(for urlString: String) {
-        guard let url = URL(string: urlString) else { return }
+    /// 每个测试用独立 host，避免与用户真实凭据互相干扰。
+    private func makeTestHost() -> String {
+        "keychain-test-\(UUID().uuidString.lowercased()).invalid"
+    }
 
-        let host = url.host ?? urlString
-        let `protocol` = url.scheme ?? "https"
+    /// 只删除本次测试自己写入的那一条。
+    ///
+    /// 绝不能只按 server 删除：那会连带清掉用户真实的 GitHub 凭据。
+    private func deleteKeychainCredential(for urlString: String, account: String) {
+        guard let url = URL(string: urlString), let host = url.host else { return }
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassInternetPassword,
             kSecAttrServer as String: host,
-            kSecAttrProtocol as String: `protocol`
+            kSecAttrAccount as String: account
         ]
 
-        // 删除匹配的所有项
         SecItemDelete(query as CFDictionary)
-
-        var serverOnlyQuery = query
-        serverOnlyQuery.removeValue(forKey: kSecAttrProtocol as String)
-        SecItemDelete(serverOnlyQuery as CFDictionary)
     }
 
     private func hasUsableDefaultSSHKey() -> Bool {
@@ -286,7 +342,7 @@ extension CredentialTests {
         // 跳过 CI 环境
         try XCTSkipIf(isRunningInCI(), "SSH callback tests skipped in CI environment")
 
-        let testURL = "https://github.com/test/repo.git"
+        let testURL = "https://\(makeTestHost())/test/repo.git"
         let testUsername = "test_user"
         let testPassword = "test_password"
 
@@ -300,7 +356,7 @@ extension CredentialTests {
 
         defer {
             // 清理
-            deleteKeychainCredential(for: testURL)
+            deleteKeychainCredential(for: testURL, account: testUsername)
         }
 
         // 调用回调函数
@@ -393,7 +449,7 @@ extension CredentialTests {
         try XCTSkipIf(isRunningInCI(), "SSH callback tests skipped in CI environment")
 
         let sshURL = "ssh://git@credential-callback-no-keychain.invalid:2014/test/repo.git"
-        deleteKeychainCredential(for: sshURL)
+        deleteKeychainCredential(for: sshURL, account: "git")
 
         guard hasUsableDefaultSSHKey() else {
             throw XCTSkip("No unencrypted default SSH key found for testing")
@@ -466,7 +522,7 @@ extension CredentialTests {
         let testURL = "https://nonexistent-domain-12345.com/test/no-credential-test.git"
 
         // 确保没有这个凭据
-        deleteKeychainCredential(for: testURL)
+        deleteKeychainCredential(for: testURL, account: "test_user")
 
         // 调用回调函数
         let urlPointer = (testURL as NSString).utf8String
